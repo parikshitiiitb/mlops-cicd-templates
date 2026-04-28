@@ -1,0 +1,115 @@
+name: ML Validation (PR)
+
+# Runs on every PR — faster than full deploy pipeline.
+# Validates the model candidate without deploying it.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "**.py"
+      - "requirements.txt"
+      - "config/**"
+      - "data/**"
+
+env:
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  software-checks:
+    name: "Software Quality Checks"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Lint
+        run: pip install ruff && ruff check .
+
+      - name: Type check
+        run: pip install mypy && mypy . --ignore-missing-imports || true
+
+      - name: Unit tests
+        run: |
+          pip install pytest pytest-cov
+          pytest tests/ -v --tb=short \
+            --cov=. \
+            --cov-fail-under=75 \
+            --cov-report=xml
+
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-coverage
+          path: coverage.xml
+
+  ml-validation:
+    name: "ML Validation Gate"
+    runs-on: ubuntu-latest
+    needs: software-checks
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download candidate model from registry
+        run: |
+          echo "Downloading candidate model..."
+          # Replace with your registry client:
+          # mlflow artifacts download --run-id ${{ github.sha }} -d artifacts/
+
+      - name: Run ML validation gate
+        run: |
+          python scripts/validate_model.py \
+            --model-path  artifacts/model.pkl \
+            --eval-data   data/eval_set.parquet \
+            --thresholds  config/validation_thresholds.yaml \
+            --output-json pr_validation_report.json
+
+      - name: Post validation results as PR comment
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let body = '## ML Validation Results\n\n';
+            try {
+              const report = JSON.parse(fs.readFileSync('pr_validation_report.json', 'utf8'));
+              const result = report.result || 'UNKNOWN';
+              const emoji  = result === 'PASS' ? '✅' : '❌';
+              body += `${emoji} **Gate result: ${result}**\n\n`;
+              if (report.checks?.accuracy) {
+                const a = report.checks.accuracy;
+                body += `| Metric | Value | Threshold |\n|--------|-------|-----------|\n`;
+                body += `| Precision | ${(a.precision||0).toFixed(3)} | ${a.min_precision_threshold||'N/A'} |\n`;
+                body += `| Recall | ${(a.recall||0).toFixed(3)} | ${a.min_recall_threshold||'N/A'} |\n`;
+              }
+            } catch(e) {
+              body += '⚠️ Could not parse validation report.\n';
+            }
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body
+            });
+
+      - name: Upload validation report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr-validation-report
+          path: pr_validation_report.json

@@ -1,0 +1,155 @@
+name: ML Deploy Pipeline
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: "Skip canary and deploy directly (emergency only)"
+        required: false
+        default: "false"
+
+env:
+  MODEL_NAME: ${{ github.event.repository.name }}
+  REGISTRY:   ${{ secrets.MODEL_REGISTRY_URL }}
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  # ════════════════════════════════════════════════════════
+  # STAGE 1: Software validation
+  # ════════════════════════════════════════════════════════
+  software-validation:
+    name: "Stage 1 · Software Validation"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Lint with ruff
+        run: |
+          pip install ruff
+          ruff check .
+
+      - name: Type-check with mypy
+        run: |
+          pip install mypy
+          mypy . --ignore-missing-imports || true
+
+      - name: Run unit tests (80% coverage required)
+        run: |
+          pip install pytest pytest-cov
+          pytest tests/ \
+            --cov=. \
+            --cov-fail-under=80 \
+            --cov-report=xml \
+            --tb=short \
+            -v
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.xml
+
+  # ════════════════════════════════════════════════════════
+  # STAGE 2: ML validation
+  # ════════════════════════════════════════════════════════
+  ml-validation:
+    name: "Stage 2 · ML Validation Gate"
+    needs: software-validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download model artifact from registry
+        run: |
+          # Pull the candidate model from the model registry
+          # Replace with your registry client command
+          echo "Downloading model from $REGISTRY/$MODEL_NAME/candidate"
+          # aws s3 cp s3://$REGISTRY/$MODEL_NAME/candidate.pkl artifacts/model.pkl
+
+      - name: Run ML validation gate
+        run: |
+          python scripts/validate_model.py \
+            --model-path artifacts/model.pkl \
+            --eval-data  data/eval_set.parquet \
+            --thresholds config/validation_thresholds.yaml \
+            --output-json validation_report.json
+
+      - name: Upload validation report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: validation-report
+          path: validation_report.json
+
+      - name: Post validation summary to PR
+        if: github.event_name == 'pull_request'
+        run: |
+          cat validation_report.json
+          # Add GitHub step summary
+          echo "## ML Validation Results" >> $GITHUB_STEP_SUMMARY
+          cat validation_report.json >> $GITHUB_STEP_SUMMARY
+
+  # ════════════════════════════════════════════════════════
+  # STAGE 3: Canary deployment
+  # ════════════════════════════════════════════════════════
+  canary-deploy:
+    name: "Stage 3 · Canary Deployment"
+    needs: ml-validation
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://your-service.example.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl
+        run: |
+          echo "${{ secrets.PROD_KUBECONFIG }}" | base64 -d > kubeconfig.yaml
+          export KUBECONFIG=kubeconfig.yaml
+
+      - name: Deploy canary (5% traffic)
+        run: bash scripts/canary_deploy.sh --traffic-pct 5 --model-name $MODEL_NAME
+
+      - name: Observe canary for 15 minutes
+        run: |
+          echo "Observing canary for 15 minutes..."
+          sleep 900
+
+      - name: Validate canary health
+        run: |
+          python scripts/validate_model.py \
+            --thresholds config/validation_thresholds.yaml \
+            --live-check \
+            --prometheus-url ${{ secrets.PROMETHEUS_URL }}
+
+      - name: Promote to 100% traffic (on success)
+        if: success()
+        run: bash scripts/canary_deploy.sh --traffic-pct 100 --model-name $MODEL_NAME
+
+      - name: Auto-rollback (on validation failure)
+        if: failure()
+        run: |
+          echo "Canary validation failed — initiating rollback"
+          bash scripts/auto_rollback.sh --model-name $MODEL_NAME
+          # Notify on-call
+          curl -X POST "${{ secrets.SLACK_WEBHOOK_URL }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"text\":\":rotating_light: Canary rollback triggered for $MODEL_NAME\"}"

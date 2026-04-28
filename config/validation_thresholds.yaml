@@ -1,0 +1,22 @@
+# ML validation gate thresholds
+# Adjust per model before deploying.
+# All values represent MINIMUM acceptable metrics.
+
+accuracy:
+  label_column: label                 # column name in eval dataset
+  min_precision: 0.85
+  min_recall: 0.80
+  max_regression_pct: 0.01            # 1% absolute precision drop = fail
+
+adversarial:
+  max_failure_rate: 0.05              # >5% trap failures = fail
+
+business_metric:
+  proxy_metric: revenue_per_prediction
+  max_drop_pct: 0.02                  # >2% drop = fail
+
+canary:
+  initial_traffic_pct: 5
+  observation_minutes: 15
+  auto_rollback_on_error_rate: 0.001  # 0.1% 5xx rate triggers rollback
+  auto_rollback_on_latency_p99_ms: 300
